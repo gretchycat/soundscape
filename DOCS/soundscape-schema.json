@@ -1,0 +1,971 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://soundscape.app/schema/v1.1/soundscape.json",
+  "title": "Soundscape Descriptor",
+  "description": "Complete deterministic descriptor for a Soundscape scene. A conforming renderer must produce bit-identical audio output for identical descriptors and seeds on any compliant platform. v1.1: adds 'bundled' asset location type for .soundscape container format.",
+  "type": "object",
+  "required": ["meta", "assets", "layers", "dimensions", "randomization", "export"],
+
+  "definitions": {
+
+    "semver": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "description": "Semantic version string (MAJOR.MINOR.PATCH)"
+    },
+
+    "uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+      "description": "RFC 4122 UUID v4"
+    },
+
+    "normalizedFloat": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0,
+      "description": "A float in the range [0.0, 1.0]"
+    },
+
+    "decibel": {
+      "type": "number",
+      "minimum": -96.0,
+      "maximum": 24.0,
+      "description": "Value in decibels"
+    },
+
+    "hertz": {
+      "type": "number",
+      "minimum": 0.1,
+      "maximum": 96000.0,
+      "description": "Frequency in Hz"
+    },
+
+    "seconds": {
+      "type": "number",
+      "minimum": 0.0,
+      "description": "Duration or timestamp in seconds"
+    },
+
+    "isoTimestamp": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO 8601 timestamp"
+    },
+
+    "curveInterpolation": {
+      "type": "string",
+      "enum": ["linear", "exponential", "sine", "step"],
+      "description": "Interpolation method between keyframes. 'step' applies no interpolation — value changes instantly at the keyframe timestamp."
+    },
+
+    "keyframe": {
+      "type": "object",
+      "required": ["t", "v"],
+      "additionalProperties": false,
+      "properties": {
+        "t": {
+          "type": "number",
+          "description": "Time position. For automation curves: seconds from render start. For dimension curves: normalized position on the dimension axis [0.0, 1.0]."
+        },
+        "v": {
+          "type": "number",
+          "description": "Parameter value at this keyframe, in the canonical units for that parameter."
+        },
+        "interp": {
+          "$ref": "#/definitions/curveInterpolation",
+          "description": "Interpolation from this keyframe to the next. Defaults to 'linear' if omitted."
+        }
+      }
+    },
+
+    "curve": {
+      "type": "object",
+      "required": ["keyframes"],
+      "additionalProperties": false,
+      "properties": {
+        "keyframes": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/definitions/keyframe" },
+          "description": "Ordered list of keyframes. Must be sorted ascending by 't'. A single keyframe is a constant value."
+        }
+      }
+    },
+
+    "loopPoints": {
+      "type": "object",
+      "required": ["start", "end"],
+      "additionalProperties": false,
+      "properties": {
+        "start": {
+          "$ref": "#/definitions/seconds",
+          "description": "Loop start point in seconds from asset start."
+        },
+        "end": {
+          "$ref": "#/definitions/seconds",
+          "description": "Loop end point in seconds from asset start. Must be greater than start."
+        },
+        "crossfadeSec": {
+          "$ref": "#/definitions/seconds",
+          "default": 0.0,
+          "description": "Duration of crossfade applied at loop boundary to eliminate clicks. 0 means hard loop."
+        }
+      }
+    },
+
+    "filterType": {
+      "type": "string",
+      "enum": ["lowpass", "highpass", "bandpass", "notch", "peaking", "lowshelf", "highshelf", "allpass"],
+      "description": "BiquadFilter type. Maps directly to Web Audio API BiquadFilterNode.type."
+    },
+
+    "waveformType": {
+      "type": "string",
+      "enum": ["sine", "triangle", "sawtooth", "square"],
+      "description": "Oscillator waveform type. Maps directly to Web Audio API OscillatorNode.type."
+    },
+
+    "noiseType": {
+      "type": "string",
+      "enum": ["white", "pink", "brown"],
+      "description": "Procedural noise color. Generated deterministically from the scene seed."
+    },
+
+    "assetLocation": {
+      "type": "string",
+      "enum": ["library", "bundled", "baseline", "embedded", "url"],
+      "description": "Where the asset data lives. 'library' = resolved from the local IndexedDB asset store by UUID; asset must be present on the rendering device. 'bundled' = stored in the assets/ folder of the .soundscape container archive, referenced by UUID filename; requires container format. 'baseline' = part of the guaranteed baseline asset library for this schema MAJOR version; every conforming renderer has this asset by definition, no bundling required. 'embedded' = base64-encoded inline in this descriptor JSON; deprecated in favour of 'bundled' for container use, retained for backward compatibility and very small assets such as short impulse responses. 'url' = fetched from a remote URI at render time; non-deterministic availability, not recommended for archival or sharing."
+    },
+
+    "licenseType": {
+      "type": "string",
+      "enum": ["CC0", "CC-BY", "CC-BY-SA", "CC-BY-NC", "CC-BY-NC-SA", "proprietary", "unknown"],
+      "description": "SPDX-compatible license identifier for the asset."
+    },
+
+    "stemGroup": {
+      "type": "string",
+      "description": "Named stem group for multi-stem export. Layers sharing a stemGroup value are mixed to a single output file. Use values like 'ambience', 'weather', 'biology', 'synthesis'."
+    },
+
+    "parameterName": {
+      "type": "string",
+      "enum": [
+        "gain.volume",
+        "gain.pan",
+        "filter.frequency",
+        "filter.q",
+        "filter.gain",
+        "reverb.wet",
+        "reverb.roomSize",
+        "delay.time",
+        "delay.feedback",
+        "delay.wet",
+        "spatial.azimuth",
+        "spatial.elevation",
+        "spatial.distance",
+        "playback.rate",
+        "playback.loopStart",
+        "playback.loopEnd",
+        "osc.frequency",
+        "binaural.carrier",
+        "binaural.beatFreq",
+        "random.gainVariance",
+        "random.pitchVariance",
+        "random.retriggerMin",
+        "random.retriggerMax"
+      ],
+      "description": "Canonical parameter name. This is the stable vocabulary for dimension mappings and automation curves. New parameters may be added in future schema versions but existing names must not be renamed."
+    },
+
+    "dimensionMapping": {
+      "type": "object",
+      "required": ["parameter", "curve"],
+      "additionalProperties": false,
+      "description": "Maps a single parameter on this layer to a dimension axis via a response curve. When the dimension value changes, the parameter is ramped to the value indicated by the curve at the new dimension position.",
+      "properties": {
+        "parameter": {
+          "$ref": "#/definitions/parameterName"
+        },
+        "curve": {
+          "$ref": "#/definitions/curve",
+          "description": "Response curve. Keyframe 't' values are normalized dimension positions [0.0, 1.0]. Keyframe 'v' values are in canonical parameter units."
+        }
+      }
+    },
+
+    "automationLane": {
+      "type": "object",
+      "required": ["parameter", "curve"],
+      "additionalProperties": false,
+      "description": "Time-based automation for a parameter. Applied during timeline/linear render. Keyframe 't' values are absolute seconds from render start.",
+      "properties": {
+        "parameter": {
+          "$ref": "#/definitions/parameterName"
+        },
+        "curve": {
+          "$ref": "#/definitions/curve"
+        }
+      }
+    },
+
+    "variantPool": {
+      "type": "object",
+      "required": ["assetIds"],
+      "additionalProperties": false,
+      "description": "A pool of interchangeable asset variants. On each trigger, one asset is selected using the seeded PRNG. Prevents mechanical repetition of identical samples.",
+      "properties": {
+        "assetIds": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/definitions/uuid" },
+          "description": "Asset UUIDs in the pool. All assets must have the same channel count and approximate duration."
+        },
+        "selectionMode": {
+          "type": "string",
+          "enum": ["random", "sequential", "random-no-repeat"],
+          "default": "random-no-repeat",
+          "description": "How the next variant is selected. 'random-no-repeat' avoids playing the same asset twice in a row."
+        }
+      }
+    },
+
+    "filterParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "BiquadFilter parameters. All fields optional; omitted fields use canonical defaults.",
+      "properties": {
+        "type": {
+          "$ref": "#/definitions/filterType",
+          "default": "lowpass"
+        },
+        "frequency": {
+          "$ref": "#/definitions/hertz",
+          "default": 8000,
+          "description": "Filter cutoff or center frequency in Hz."
+        },
+        "q": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 30.0,
+          "default": 1.0,
+          "description": "Filter Q factor. Higher values produce a narrower, more resonant response."
+        },
+        "gain": {
+          "$ref": "#/definitions/decibel",
+          "default": 0.0,
+          "description": "Gain in dB. Only applies to peaking, lowshelf, highshelf filter types."
+        }
+      }
+    },
+
+    "reverbParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "wet": {
+          "$ref": "#/definitions/normalizedFloat",
+          "default": 0.0,
+          "description": "Wet/dry mix. 0.0 = dry only, 1.0 = wet only."
+        },
+        "impulseResponseId": {
+          "$ref": "#/definitions/uuid",
+          "description": "Asset UUID of the impulse response WAV used for convolution. Must reference a mono or stereo WAV asset in the asset manifest."
+        },
+        "roomSize": {
+          "type": "string",
+          "enum": ["tiny", "small", "medium", "large", "cathedral", "cave", "outdoor"],
+          "description": "Named room size preset. Used when impulseResponseId is absent. The renderer selects a bundled impulse response matching this description."
+        }
+      }
+    },
+
+    "delayParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "time": {
+          "$ref": "#/definitions/seconds",
+          "maximum": 5.0,
+          "default": 0.25,
+          "description": "Delay time in seconds."
+        },
+        "feedback": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 0.99,
+          "default": 0.3,
+          "description": "Feedback amount [0.0, 0.99]. Values at or above 1.0 are not permitted as they produce infinite gain."
+        },
+        "wet": {
+          "$ref": "#/definitions/normalizedFloat",
+          "default": 0.0,
+          "description": "Wet/dry mix."
+        }
+      }
+    },
+
+    "spatialParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "3D spatial positioning using HRTF panning model. Requires headphones for full effect.",
+      "properties": {
+        "azimuth": {
+          "type": "number",
+          "minimum": -180.0,
+          "maximum": 180.0,
+          "default": 0.0,
+          "description": "Horizontal angle in degrees. 0 = front, 90 = right, -90 = left, 180/-180 = behind."
+        },
+        "elevation": {
+          "type": "number",
+          "minimum": -90.0,
+          "maximum": 90.0,
+          "default": 0.0,
+          "description": "Vertical angle in degrees. 0 = ear level, 90 = directly above, -90 = directly below."
+        },
+        "distance": {
+          "$ref": "#/definitions/normalizedFloat",
+          "default": 0.5,
+          "description": "Normalized distance [0.0, 1.0]. 0.0 = at the listener, 1.0 = maximum distance. Controls gain rolloff and air absorption modeling."
+        },
+        "panningModel": {
+          "type": "string",
+          "enum": ["HRTF", "equalpower"],
+          "default": "HRTF",
+          "description": "HRTF for headphone spatial audio. equalpower for speaker-safe simple panning."
+        }
+      }
+    },
+
+    "randomizationParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Per-layer randomization settings. All variance values are drawn from the seeded PRNG on each trigger or loop cycle.",
+      "properties": {
+        "gainVariance": {
+          "$ref": "#/definitions/normalizedFloat",
+          "default": 0.0,
+          "description": "Maximum random gain offset applied each cycle, as a fraction of the base gain. E.g. 0.1 means gain varies ±10% around the base value."
+        },
+        "pitchVariance": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 2.0,
+          "default": 0.0,
+          "description": "Maximum random playback rate offset in semitones. Applied as a multiplicative factor derived from 2^(semitones/12)."
+        },
+        "retriggerMin": {
+          "$ref": "#/definitions/seconds",
+          "description": "Minimum interval between oneshot triggers in seconds. Required for oneshot layers."
+        },
+        "retriggerMax": {
+          "$ref": "#/definitions/seconds",
+          "description": "Maximum interval between oneshot triggers in seconds. Required for oneshot layers. Must be >= retriggerMin."
+        },
+        "retriggerOffsetVariance": {
+          "$ref": "#/definitions/seconds",
+          "default": 0.0,
+          "description": "Additional random time offset applied to each retrigger interval, drawn uniformly from [0, retriggerOffsetVariance]."
+        }
+      }
+    },
+
+    "baseLayerParams": {
+      "type": "object",
+      "description": "Parameters common to all layer types.",
+      "required": ["id", "type", "label"],
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/uuid",
+          "description": "Unique identifier for this layer within the scene. Used by automation lanes and dimension mappings to reference the layer."
+        },
+        "label": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Human-readable layer name displayed in the UI."
+        },
+        "type": {
+          "type": "string",
+          "description": "Layer type discriminator."
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Whether this layer is active. Disabled layers are present in the descriptor but produce no audio."
+        },
+        "gain": {
+          "$ref": "#/definitions/normalizedFloat",
+          "default": 0.5,
+          "description": "Base output gain [0.0, 1.0]."
+        },
+        "pan": {
+          "type": "number",
+          "minimum": -1.0,
+          "maximum": 1.0,
+          "default": 0.0,
+          "description": "Simple stereo pan position. -1.0 = hard left, 0.0 = center, 1.0 = hard right. Ignored if spatial is defined."
+        },
+        "filter": {
+          "$ref": "#/definitions/filterParams"
+        },
+        "reverb": {
+          "$ref": "#/definitions/reverbParams"
+        },
+        "delay": {
+          "$ref": "#/definitions/delayParams"
+        },
+        "spatial": {
+          "$ref": "#/definitions/spatialParams"
+        },
+        "randomization": {
+          "$ref": "#/definitions/randomizationParams"
+        },
+        "stemGroup": {
+          "$ref": "#/definitions/stemGroup"
+        },
+        "dimensionMappings": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/dimensionMapping" },
+          "description": "List of dimension response curves for this layer. Each entry maps one parameter to one dimension axis."
+        },
+        "automationLanes": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/automationLane" },
+          "description": "Time-based automation applied during linear/timeline render."
+        }
+      }
+    }
+  },
+
+  "properties": {
+
+    "meta": {
+      "type": "object",
+      "required": ["schemaVersion", "id", "title", "createdAt"],
+      "additionalProperties": false,
+      "description": "Scene-level metadata.",
+      "properties": {
+        "schemaVersion": {
+          "$ref": "#/definitions/semver",
+          "description": "Version of this schema the descriptor conforms to. Renderers must reject descriptors with a schemaVersion MAJOR value higher than their supported maximum."
+        },
+        "libraryVersion": {
+          "$ref": "#/definitions/semver",
+          "description": "Version of the bundled asset library this scene was authored against. Informational only; does not affect rendering of scenes using external or embedded assets."
+        },
+        "id": {
+          "$ref": "#/definitions/uuid",
+          "description": "Globally unique scene identifier. Preserved across saves and exports."
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Scene title displayed in the UI and used as default export filename."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 1024,
+          "description": "Optional long-form description of the scene."
+        },
+        "author": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Author name. Used in export metadata."
+        },
+        "tags": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 32 },
+          "maxItems": 16,
+          "description": "Searchable tags. E.g. ['forest', 'night', 'rain', 'calm']"
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "nature",
+            "weather",
+            "urban",
+            "indoor",
+            "industrial",
+            "fantasy",
+            "scifi",
+            "horror",
+            "historical",
+            "underwater",
+            "space",
+            "game-audio",
+            "podcast",
+            "therapeutic",
+            "custom"
+          ],
+          "description": "Primary scene category for library browsing."
+        },
+        "createdAt": {
+          "$ref": "#/definitions/isoTimestamp"
+        },
+        "modifiedAt": {
+          "$ref": "#/definitions/isoTimestamp"
+        },
+        "thumbnailAssetId": {
+          "$ref": "#/definitions/uuid",
+          "description": "Asset UUID of a PNG or JPEG image used as the scene thumbnail. Must reference an image asset in the asset manifest."
+        }
+      }
+    },
+
+    "assets": {
+      "type": "array",
+      "description": "Manifest of all assets referenced by this scene. Every assetId used anywhere in the descriptor must appear here.",
+      "items": {
+        "type": "object",
+        "required": ["id", "filename", "location", "mediaType"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "$ref": "#/definitions/uuid",
+            "description": "Asset UUID. Stable identifier used throughout the descriptor."
+          },
+          "filename": {
+            "type": "string",
+            "description": "Original filename including extension. Informational; not used for resolution."
+          },
+          "location": {
+            "$ref": "#/definitions/assetLocation"
+          },
+          "url": {
+            "type": "string",
+            "format": "uri",
+            "description": "Remote URL. Required when location is 'url'."
+          },
+          "embeddedData": {
+            "type": "string",
+            "description": "Base64-encoded asset data. Required when location is 'embedded'. Suitable only for small assets (impulse responses, short oneshots). Not recommended for long samples."
+          },
+          "contentHash": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "description": "SHA-256 content hash of the raw asset bytes, prefixed with 'sha256:'. Used to verify asset integrity and detect corruption. Required for 'library', 'bundled', and 'baseline' locations. Renderers must verify this hash before using the asset and must reject mismatches."
+          },
+          "baselineVersion": {
+            "$ref": "#/definitions/semver",
+            "description": "Required when location is 'baseline'. The schema MAJOR.MINOR.PATCH version of the baseline library in which this asset was first introduced. A renderer conforming to that version or later is guaranteed to have this asset. E.g. '1.0.0' means the asset has been in the baseline since the initial v1 library."
+          },
+          "mediaType": {
+            "type": "string",
+            "enum": ["audio/wav", "audio/mpeg", "audio/ogg", "audio/flac", "image/png", "image/jpeg"],
+            "description": "MIME type of the asset."
+          },
+          "durationSec": {
+            "$ref": "#/definitions/seconds",
+            "description": "Duration of audio assets in seconds. Informational; used by the UI for display."
+          },
+          "sampleRate": {
+            "type": "integer",
+            "enum": [22050, 44100, 48000, 88200, 96000],
+            "description": "Native sample rate of the audio asset in Hz."
+          },
+          "channels": {
+            "type": "integer",
+            "enum": [1, 2, 4],
+            "description": "Channel count. 1 = mono, 2 = stereo, 4 = first-order ambisonics."
+          },
+          "loopPoints": {
+            "$ref": "#/definitions/loopPoints",
+            "description": "Loop points for looping sample layers. If absent, the layer loops from 0 to end."
+          },
+          "license": {
+            "$ref": "#/definitions/licenseType"
+          },
+          "attribution": {
+            "type": "string",
+            "maxLength": 256,
+            "description": "Required attribution string for CC-BY and CC-BY-SA assets. Included in export metadata."
+          },
+          "source": {
+            "type": "string",
+            "format": "uri",
+            "description": "URL of the original asset source. E.g. a Freesound.org permalink."
+          },
+          "tags": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Descriptive tags for library search."
+          }
+        }
+      }
+    },
+
+    "layers": {
+      "type": "array",
+      "description": "Ordered list of audio layers. Rendered in order; later layers are mixed on top of earlier ones. Order affects only the UI stack display — all layers mix to the same output bus.",
+      "items": {
+        "oneOf": [
+
+          {
+            "allOf": [
+              { "$ref": "#/definitions/baseLayerParams" },
+              {
+                "type": "object",
+                "required": ["type", "assetId", "playbackMode"],
+                "additionalProperties": true,
+                "description": "Sample player layer. Plays a recorded audio asset.",
+                "properties": {
+                  "type": { "type": "string", "enum": ["sample"] },
+                  "assetId": {
+                    "$ref": "#/definitions/uuid",
+                    "description": "UUID of the audio asset to play. Must exist in the assets manifest."
+                  },
+                  "variantPool": {
+                    "$ref": "#/definitions/variantPool",
+                    "description": "If present, overrides assetId. On each trigger, one asset is selected from the pool."
+                  },
+                  "playbackMode": {
+                    "type": "string",
+                    "enum": ["loop", "oneshot"],
+                    "description": "Loop: plays continuously, looping at defined loop points. Oneshot: plays once per trigger, then waits for retrigger interval."
+                  },
+                  "playbackRate": {
+                    "type": "number",
+                    "minimum": 0.1,
+                    "maximum": 8.0,
+                    "default": 1.0,
+                    "description": "Playback rate multiplier. 1.0 = original speed/pitch. 0.5 = half speed (one octave down). 2.0 = double speed (one octave up)."
+                  },
+                  "startOffset": {
+                    "$ref": "#/definitions/seconds",
+                    "default": 0.0,
+                    "description": "Playback start position within the asset in seconds. Allows trimming the beginning of a sample."
+                  }
+                }
+              }
+            ]
+          },
+
+          {
+            "allOf": [
+              { "$ref": "#/definitions/baseLayerParams" },
+              {
+                "type": "object",
+                "required": ["type", "waveform", "frequency"],
+                "additionalProperties": true,
+                "description": "Oscillator layer. Generates a continuous periodic waveform.",
+                "properties": {
+                  "type": { "type": "string", "enum": ["oscillator"] },
+                  "waveform": {
+                    "$ref": "#/definitions/waveformType"
+                  },
+                  "frequency": {
+                    "$ref": "#/definitions/hertz",
+                    "description": "Oscillator frequency in Hz. E.g. 60.0 for mains hum, 110.0 for sub bass."
+                  },
+                  "detune": {
+                    "type": "number",
+                    "minimum": -1200,
+                    "maximum": 1200,
+                    "default": 0,
+                    "description": "Fine tuning in cents (100 cents = 1 semitone). Used for chorus/ensemble layering of multiple oscillators."
+                  }
+                }
+              }
+            ]
+          },
+
+          {
+            "allOf": [
+              { "$ref": "#/definitions/baseLayerParams" },
+              {
+                "type": "object",
+                "required": ["type", "noiseType"],
+                "additionalProperties": true,
+                "description": "Procedural noise layer. Generated deterministically from scene seed.",
+                "properties": {
+                  "type": { "type": "string", "enum": ["noise"] },
+                  "noiseType": {
+                    "$ref": "#/definitions/noiseType"
+                  },
+                  "bufferDurationSec": {
+                    "$ref": "#/definitions/seconds",
+                    "default": 4.0,
+                    "minimum": 1.0,
+                    "maximum": 30.0,
+                    "description": "Duration of the generated noise buffer in seconds before it loops. Longer buffers reduce perceptible periodicity. Shorter buffers use less memory."
+                  },
+                  "playbackRate": {
+                    "type": "number",
+                    "minimum": 0.1,
+                    "maximum": 8.0,
+                    "default": 1.0,
+                    "description": "Playback rate of the noise buffer. Changes both speed and perceived pitch character of the noise."
+                  }
+                }
+              }
+            ]
+          },
+
+          {
+            "allOf": [
+              { "$ref": "#/definitions/baseLayerParams" },
+              {
+                "type": "object",
+                "required": ["type", "carrierFrequency", "beatFrequency"],
+                "additionalProperties": true,
+                "description": "Binaural beat layer. Two oscillators, one per channel, detuned by beatFrequency. Requires headphones.",
+                "properties": {
+                  "type": { "type": "string", "enum": ["binaural"] },
+                  "carrierFrequency": {
+                    "$ref": "#/definitions/hertz",
+                    "minimum": 80,
+                    "maximum": 500,
+                    "description": "Base carrier frequency in Hz. Both ears hear a tone near this frequency. Typical range 100–300 Hz."
+                  },
+                  "beatFrequency": {
+                    "type": "number",
+                    "minimum": 0.5,
+                    "maximum": 40.0,
+                    "description": "Beat frequency in Hz. Left ear receives carrierFrequency, right ear receives carrierFrequency + beatFrequency. The perceived beat equals the difference. Delta: 0.5–4, Theta: 4–8, Alpha: 8–13, Beta: 13–30, Gamma: 30–40."
+                  },
+                  "waveform": {
+                    "$ref": "#/definitions/waveformType",
+                    "default": "sine",
+                    "description": "Waveform used for both oscillators. Sine is standard for binaural beats; other waveforms produce harsher tones."
+                  }
+                }
+              }
+            ]
+          },
+
+          {
+            "allOf": [
+              { "$ref": "#/definitions/baseLayerParams" },
+              {
+                "type": "object",
+                "required": ["type", "modulatorLayerId", "carrierLayerId", "modulationTarget"],
+                "additionalProperties": true,
+                "description": "Modulator layer. Routes one layer's output as a modulation signal to control a parameter on another layer. Enables AM synthesis, LFO effects, tremolo, and filter sweeps.",
+                "properties": {
+                  "type": { "type": "string", "enum": ["modulator"] },
+                  "modulatorLayerId": {
+                    "$ref": "#/definitions/uuid",
+                    "description": "UUID of the layer whose output is used as the modulation signal. This layer's audio output is used as a control signal, not mixed to the output bus."
+                  },
+                  "carrierLayerId": {
+                    "$ref": "#/definitions/uuid",
+                    "description": "UUID of the layer whose parameter is being modulated."
+                  },
+                  "modulationTarget": {
+                    "$ref": "#/definitions/parameterName",
+                    "description": "The parameter on the carrier layer that is modulated."
+                  },
+                  "depth": {
+                    "$ref": "#/definitions/normalizedFloat",
+                    "default": 1.0,
+                    "description": "Modulation depth [0.0, 1.0]. Scales the modulator signal before applying to the target parameter."
+                  }
+                }
+              }
+            ]
+          }
+
+        ]
+      }
+    },
+
+    "dimensions": {
+      "type": "array",
+      "description": "Named parameter dimensions. Each dimension is an axis [0.0, 1.0] that can drive parameter changes across all layers simultaneously via dimension mappings.",
+      "items": {
+        "type": "object",
+        "required": ["id", "label", "defaultValue"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{0,31}$",
+            "description": "Stable machine-readable dimension identifier. Used in automation lanes and game API calls. E.g. 'intensity', 'time_of_day', 'weather', 'danger'."
+          },
+          "label": {
+            "type": "string",
+            "maxLength": 64,
+            "description": "Human-readable label displayed in the UI."
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 256,
+            "description": "Optional description of what this dimension represents and how it affects the soundscape."
+          },
+          "defaultValue": {
+            "$ref": "#/definitions/normalizedFloat",
+            "description": "Initial dimension value when the scene loads."
+          },
+          "minLabel": {
+            "type": "string",
+            "maxLength": 32,
+            "description": "Label for the minimum end of the dimension axis. E.g. 'Calm', 'Dawn', 'Clear'."
+          },
+          "maxLabel": {
+            "type": "string",
+            "maxLength": 32,
+            "description": "Label for the maximum end of the dimension axis. E.g. 'Chaotic', 'Dusk', 'Storm'."
+          },
+          "transitionSec": {
+            "$ref": "#/definitions/seconds",
+            "default": 2.0,
+            "description": "Default crossfade duration in seconds when this dimension value changes. Individual layer mappings may override this via AudioParam scheduling."
+          },
+          "automationCurve": {
+            "$ref": "#/definitions/curve",
+            "description": "Optional time-based automation of this dimension's value during a linear render. Keyframe 't' values are seconds from render start. If present, overrides the static defaultValue during export."
+          },
+          "gameApiEnabled": {
+            "type": "boolean",
+            "default": false,
+            "description": "If true, this dimension is exposed via the game API and can be driven by external software."
+          }
+        }
+      }
+    },
+
+    "randomization": {
+      "type": "object",
+      "required": ["seed"],
+      "additionalProperties": false,
+      "description": "Scene-level randomization settings. Controls the seeded PRNG used for all non-deterministic elements.",
+      "properties": {
+        "seed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "description": "32-bit unsigned integer seed for the xoshiro128++ PRNG. All random decisions in the render — noise buffer generation, oneshot timing, variant selection, parameter variance — draw from this generator in a defined order. Identical seed + identical descriptor = identical output."
+        },
+        "algorithm": {
+          "type": "string",
+          "enum": ["xoshiro128++"],
+          "default": "xoshiro128++",
+          "description": "PRNG algorithm. Fixed to xoshiro128++ in schema v1.x. Future schema versions may add algorithms; renderers must reject unknown algorithms."
+        }
+      }
+    },
+
+    "export": {
+      "type": "object",
+      "required": ["durationSec", "sampleRate"],
+      "additionalProperties": false,
+      "description": "Export configuration. Defines how the scene renders to an audio file.",
+      "properties": {
+        "durationSec": {
+          "$ref": "#/definitions/seconds",
+          "minimum": 1.0,
+          "description": "Total render duration in seconds."
+        },
+        "sampleRate": {
+          "type": "integer",
+          "enum": [44100, 48000, 96000],
+          "default": 48000,
+          "description": "Output sample rate in Hz. 48000 recommended for general use. 44100 for Spotify/streaming compatibility. 96000 for professional production."
+        },
+        "bitDepth": {
+          "type": "integer",
+          "enum": [16, 24, 32],
+          "default": 24,
+          "description": "Output bit depth. 24-bit recommended for production masters. 16-bit for streaming delivery."
+        },
+        "channels": {
+          "type": "integer",
+          "enum": [1, 2, 4],
+          "default": 2,
+          "description": "Output channel count. 1 = mono, 2 = stereo, 4 = first-order ambisonics (requires ambisonic-capable renderer)."
+        },
+        "loopExport": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "If present, the exported file includes loop point metadata in the WAV smpl chunk, compatible with Unity, Unreal, and Godot.",
+          "properties": {
+            "loopStart": {
+              "$ref": "#/definitions/seconds",
+              "description": "Loop start point in the rendered output in seconds."
+            },
+            "loopEnd": {
+              "$ref": "#/definitions/seconds",
+              "description": "Loop end point in the rendered output in seconds. Must be <= durationSec."
+            }
+          },
+          "required": ["loopStart", "loopEnd"]
+        },
+        "stems": {
+          "type": "boolean",
+          "default": false,
+          "description": "If true, export each stemGroup as a separate time-aligned WAV file in addition to the stereo mix."
+        },
+        "normalize": {
+          "type": "boolean",
+          "default": false,
+          "description": "If true, apply peak normalization to the output so the loudest sample reaches -0.1 dBFS."
+        },
+        "fadeIn": {
+          "$ref": "#/definitions/seconds",
+          "default": 0.0,
+          "description": "Duration of linear fade in applied to the start of the render."
+        },
+        "fadeOut": {
+          "$ref": "#/definitions/seconds",
+          "default": 0.0,
+          "description": "Duration of linear fade out applied to the end of the render."
+        },
+        "metadata": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "ID3/Vorbis tags embedded in the exported file.",
+          "properties": {
+            "title": { "type": "string", "maxLength": 128 },
+            "artist": { "type": "string", "maxLength": 128 },
+            "album": { "type": "string", "maxLength": 128 },
+            "year": { "type": "integer", "minimum": 1900, "maximum": 2100 },
+            "genre": { "type": "string", "maxLength": 64 },
+            "comment": { "type": "string", "maxLength": 512 },
+            "attribution": {
+              "type": "string",
+              "maxLength": 1024,
+              "description": "Aggregated attribution string for all CC-BY/CC-BY-SA assets used in this scene. Renderers should auto-populate this from asset manifest attribution fields."
+            }
+          }
+        }
+      }
+    },
+
+    "container": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional. Present only when this descriptor is used inside a .soundscape container archive. Describes the container structure and lists which assets are bundled. When this block is absent, the descriptor is a standalone JSON file and all assets must resolve via 'library', 'baseline', 'embedded', or 'url' locations.",
+      "properties": {
+        "formatVersion": {
+          "$ref": "#/definitions/semver",
+          "description": "Version of the .soundscape container format specification. Independent of the descriptor schema version. Current: '1.0.0'."
+        },
+        "bundledAssetIds": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/uuid" },
+          "description": "List of asset UUIDs that are physically present in the assets/ folder of this container archive. Every UUID listed here must appear in the assets manifest with location 'bundled'. Renderers use this list to verify container completeness before attempting to render."
+        },
+        "recommendedMaxBundleSizeMb": {
+          "type": "number",
+          "description": "Informational. The total uncompressed size of all bundled assets in megabytes, as calculated at authoring time. Not enforced by the renderer; used by sharing infrastructure to warn users about large downloads."
+        }
+      }
+    }
+
+  },
+
+  "_changelog": {
+    "v1.1.0": [
+      "Added 'bundled' and 'baseline' to assetLocation enum.",
+      "Added 'baselineVersion' field to asset manifest entries.",
+      "Added 'container' top-level block describing .soundscape archive structure.",
+      "Updated contentHash description: now required for 'bundled' and 'baseline' locations in addition to 'library'.",
+      "Updated $id and description to reflect v1.1."
+    ],
+    "v1.0.0": [
+      "Initial release."
+    ]
+  }
+}
